@@ -312,6 +312,8 @@ impl Plan {
 struct Overlay {
     regions: Vec<(usize, Vec<u8>)>,
     stray: bool,
+    /// The first write outside the regions: address and width (for [`stray_census`]).
+    stray_at: Option<(usize, usize)>,
     /// 0, or the reason (`R_*`) the call is not judged.
     skipped: usize,
 }
@@ -332,7 +334,12 @@ impl Overlay {
     fn write<const N: usize>(&mut self, a: usize, v: [u8; N]) {
         match self.find(a, N) {
             Some((i, o)) => self.regions[i].1[o..o + N].copy_from_slice(&v),
-            None => self.stray = true,
+            None => {
+                self.stray = true;
+                if self.stray_at.is_none() {
+                    self.stray_at = Some((a, N));
+                }
+            }
         }
     }
 }
@@ -487,6 +494,11 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
     }
     let size_a = m::node_size_a(nsub as u16);
     let size_b = m::node_size_b(nsub as u16);
+    // Subresources the call may emit barriers for: the texture's, and with an alias group every member's too. A
+    // stray-write census (2026-11-29, boat mission: 102,338 calls skipped as "write outside the bound" in 24.5 M
+    // TRACKER_TRACK calls, all on the index-0 context) showed single calls emitting 7 to 30 texture barriers into a
+    // room sized from the texture alone (4 to 22): the emit moves every member, and each gets its barriers.
+    let mut subs = nsub;
     // The alias group: the emit moves every member to `0x11C`, so the members' own record fields for this context are
     // read and written too. They are copied now, before the original runs, so that ours sees them as the original did.
     if rd::<u8>(tex + 0x10) & 4 == 0 {
@@ -517,6 +529,9 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
                     return Err(R_FIELDS);
                 }
                 add_record(&mut p, mrec, idx, slot, epoch, mnsub, slotted)?;
+                if room_alias() {
+                    subs += mnsub;
+                }
             }
         }
     }
@@ -532,6 +547,15 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
         let want = size_a + size_b + 32;
         p.add(addr as usize, want.min(pool_end - addr) as usize);
     }
+    plan_list(&mut p, ctx, vtable, subs)?;
+    Ok(p)
+}
+
+/// The list part of [`plan`]: the context's flags byte, the list's counters, the next groups and the tail of the
+/// barrier arrays, with room for `subs` subresources. A context of another class is left out (a call that needs no
+/// barrier is judged; one that emits asks the title's virtual method, and the model says so).
+fn plan_list(p: &mut Plan, ctx: usize, vtable: usize, subs: usize) -> Result<(), usize> {
+    let b = base();
     // the list the emit goes to, by the context's class
     let f = rd::<usize>(vtable + 0x10);
     let list = if f == b + m::EMIT_GFX_THUNK {
@@ -539,13 +563,11 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
     } else if f == b + m::EMIT_COMPUTE_THUNK {
         ctx + m::LIST_COMPUTE
     } else {
-        // another class: a call that needs no barrier is judged; one that emits asks the title's virtual method
-        // (the model then says so and the call is skipped)
-        return Ok(p);
+        return Ok(());
     };
     p.add(ctx + m::CTX_FLAGS, 1);
     p.add(list + m::L_GROUP_COUNT, 16);
-    let room = (2 * nsub + 2).min(m::MAX_BARRIERS as usize);
+    let room = (2 * subs + 2).min(m::MAX_BARRIERS as usize);
     let groups = rd::<u32>(list + m::L_GROUP_COUNT) as usize;
     let first_group = groups.max(1) - 1;
     let last_group = (first_group + room + 1).min(m::MAX_GROUPS as usize);
@@ -567,7 +589,171 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
         list + m::L_BUF_BARRIERS + (buf_n + 1) * 40,
         room.min(cap - buf_n) * 40,
     );
-    Ok(p)
+    Ok(())
+}
+
+/// Whether [`plan`] sizes the barrier room by the alias group's subresources too (`VICTORY_L2_ROOM_ALIAS`, on
+/// unless `0`; off: the texture's own, as before).
+fn room_alias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_L2_ROOM_ALIAS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Where a write the plan did not cover lands, named by the structures the call touches: the texture's record (its
+/// per-slot pending pointers, epochs, columns), the context and the list it emits to (groups, barrier arrays,
+/// counters), the node pool (relative to the cursor the plan gave room from), the chain tails' targets, the texture
+/// object, the image. Offsets only: no bytes of the title.
+fn stray_kind(ctx: usize, tex: usize, a: usize) -> String {
+    let b = base();
+    let ok = |p: usize| (0x1_0000..0x7FFF_FFFF_FFFF).contains(&p);
+    let slot = rd::<u32>(ctx + m::CTX_SLOT);
+    let idx = rd::<u32>(ctx + m::CTX_INDEX) as usize;
+    let tag = if slot < 5 { format!("slot {slot}") } else { format!("slot {slot:#x}") };
+    // the texture's record
+    if ok(tex) {
+        let id = usize::from(rd::<u16>(tex + 0x12));
+        let table = rd::<usize>(b + m::RECORD_TABLE);
+        if id > 0 && ok(table) {
+            let rec = rd::<usize>(table + (id - 1) * 8);
+            if ok(rec) {
+                let nsub = usize::from(rd::<u16>(rec + 0x80)).max(1);
+                let end = rec + 0x84 + 12 * nsub * 8;
+                if (rec..end).contains(&a) {
+                    let o = a - rec;
+                    let what = match o {
+                        0x00..=0x27 => format!("pending A[{}]", o / 8),
+                        0x28..=0x4F => format!("pending B[{}]", (o - 0x28) / 8),
+                        0x50..=0x7F => format!("epoch[{}]{}", (o - 0x50) / 4, if (o - 0x50) / 4 == idx { " (own)" } else { " (other column)" }),
+                        0x80..=0x83 => "nsub".to_string(),
+                        _ => {
+                            let col = (o - 0x84) / (nsub * 8);
+                            format!("column[{col}]{}", if col == idx { " (own)" } else { " (other column)" })
+                        }
+                    };
+                    return format!("record {what}; {tag}");
+                }
+            }
+        }
+        if (tex..tex + 0x80).contains(&a) {
+            return format!("texture object +{:#x}; {tag}", a - tex);
+        }
+    }
+    // the context's list (by its class) and the rest of the context
+    if ok(ctx) && (ctx..ctx + 0x2E000).contains(&a) {
+        let f = rd::<usize>(rd::<usize>(ctx) + 0x10);
+        for (name, list) in [("gfx list", ctx + m::LIST_GFX), ("compute list", ctx + m::LIST_COMPUTE)] {
+            if (list..list + m::L_BUF_COUNT + 4).contains(&a) {
+                let o = a - list;
+                let used = if f == b + m::EMIT_GFX_THUNK { "gfx" } else if f == b + m::EMIT_COMPUTE_THUNK { "compute" } else { "other" };
+                let what = if o >= m::L_GROUP_COUNT {
+                    format!("counters +{:#x}", o - m::L_GROUP_COUNT)
+                } else if o >= m::L_BUF_BARRIERS {
+                    let n = (o - m::L_BUF_BARRIERS) / 40;
+                    format!("buffer barrier {n} (count {})", rd::<u32>(list + m::L_BUF_COUNT))
+                } else if o >= m::L_TEX_BARRIERS {
+                    let n = (o - m::L_TEX_BARRIERS) / 64;
+                    format!("texture barrier {n} (count {})", rd::<u32>(list + m::L_TEX_COUNT))
+                } else if o >= m::L_GROUPS {
+                    format!("group {} (count {})", (o - m::L_GROUPS) / 16, rd::<u32>(list + m::L_GROUP_COUNT))
+                } else {
+                    format!("+{o:#x}")
+                };
+                return format!("{name} {what}; context class {used}; {tag}");
+            }
+        }
+        return format!("context +{:#x}; {tag}", a - ctx);
+    }
+    // the node pool, relative to the cursor (the plan gives room from the aligned cursor on)
+    if ok(ctx) {
+        let pool = ctx + m::CTX_POOL;
+        let (pbase, size, cursor) = (rd::<u64>(pool) as usize, rd::<u32>(pool + 8) as usize, rd::<u32>(pool + 0x10) as usize);
+        if ok(pbase) && (pbase..pbase + size).contains(&a) {
+            let at = (pbase + cursor + 7) & !7;
+            let rel = a as isize - at as isize;
+            return format!("pool cursor{}{:#x} (pool size {size:#x}); {tag}", if rel < 0 { "-" } else { "+" }, rel.unsigned_abs());
+        }
+        for (name, at) in [("tail A", m::CTX_TAIL_A), ("tail B", m::CTX_TAIL_B)] {
+            let t = rd::<usize>(ctx + at);
+            if ok(t) && a >= t.saturating_sub(0x100) && a < t + 0x100 {
+                return format!("{name} target{}{:#x}; {tag}", if a < t { "-" } else { "+" }, a.abs_diff(t));
+            }
+        }
+    }
+    if a >= b && a < b + 0x1000_0000 {
+        return format!("image +{:#x}; {tag}", a - b);
+    }
+    format!("elsewhere; {tag}")
+}
+
+/// Counts the writes outside the plan by [`stray_kind`] and prints the most common ones at 1, 10, 100, ... strays
+/// and every 50,000 after that, with the first eight cases in full.
+fn stray_census(stats: &Stats, ctx: usize, tex: usize, a: usize, n: usize) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static KINDS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    let kind = format!("{}: {}", stats.name, stray_kind(ctx, tex, a));
+    let total = TOTAL.fetch_add(1, Relaxed) + 1;
+    if total <= 8 {
+        eprintln!(
+            "VIctory: layer 2 check: stray write {total}: {kind}; {n} bytes at {:#x}, ctx {ctx:#x} index {} epoch {:#x} enable {} mode {} tex {tex:#x}",
+            a,
+            rd::<u32>(ctx + m::CTX_INDEX),
+            rd::<u32>(ctx + m::CTX_EPOCH),
+            rd::<u8>(ctx + m::CTX_ENABLE),
+            rd::<u8>(ctx + m::CTX_MODE)
+        );
+    }
+    let mut guard = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    *map.entry(kind).or_insert(0) += 1;
+    let due = matches!(total, 1 | 10 | 100 | 1_000 | 10_000) || total.is_multiple_of(50_000);
+    if due {
+        let mut top: Vec<(&String, &u64)> = map.iter().collect();
+        top.sort_by(|x, y| y.1.cmp(x.1));
+        let lines: Vec<String> = top.iter().take(15).map(|(k, v)| format!("{v} {k}")).collect();
+        eprintln!(
+            "VIctory: layer 2 check: writes outside the bound, {total} so far, {} kinds; most common: {}",
+            map.len(),
+            lines.join(" | ")
+        );
+    }
+}
+
+/// For the first strays: the plan the call had (every region as an offset from the context, or absolute when far
+/// from it), the list counters as they were before the call (from the snapshot) and live, and where the stray went.
+fn stray_plan(plan: &Plan, ov: &Overlay, ctx: usize, a: usize) {
+    static SHOWN: AtomicU64 = AtomicU64::new(0);
+    if SHOWN.fetch_add(1, Relaxed) >= 4 || ctx == 0 {
+        return;
+    }
+    let rel = |x: usize| {
+        if x >= ctx && x < ctx + 0x40000 { format!("ctx+{:#x}", x - ctx) } else { format!("{x:#x}") }
+    };
+    let regions: Vec<String> = plan.regions.iter().map(|&(s, l)| format!("{}+{l:#x}", rel(s))).collect();
+    let counters = |list: usize| {
+        let snap = ov.read::<16>(list + m::L_GROUP_COUNT);
+        let g = u32::from_le_bytes(snap[0..4].try_into().unwrap());
+        let t = u32::from_le_bytes(snap[8..12].try_into().unwrap());
+        let bb = u32::from_le_bytes(snap[12..16].try_into().unwrap());
+        format!(
+            "before g{g} t{t} b{bb}, live g{} t{} b{}",
+            rd::<u32>(list + m::L_GROUP_COUNT),
+            rd::<u32>(list + m::L_TEX_COUNT),
+            rd::<u32>(list + m::L_BUF_COUNT)
+        )
+    };
+    let f = rd::<usize>(rd::<usize>(ctx) + 0x10).wrapping_sub(base());
+    eprintln!(
+        "VIctory: layer 2 check: stray plan: write at {}; vtable+0x10 = image+{f:#x} (gfx {:#x}, compute {:#x}); gfx list {}; compute list {}; {} regions: {}",
+        rel(a),
+        m::EMIT_GFX_THUNK,
+        m::EMIT_COMPUTE_THUNK,
+        counters(ctx + m::LIST_GFX),
+        counters(ctx + m::LIST_COMPUTE),
+        regions.len(),
+        regions.join(" ")
+    );
 }
 
 fn hexs(b: &[u8]) -> String {
@@ -725,9 +911,14 @@ fn checked<R: Copy + PartialEq + std::fmt::Debug>(
     let mut ov = Overlay {
         regions: before,
         stray: false,
+        stray_at: None,
         skipped: 0,
     };
     let ours = model(&mut ov);
+    if let (true, Some((a, n))) = (ov.stray, ov.stray_at) {
+        stray_census(stats, ctx_tex.0, ctx_tex.1, a, n);
+        stray_plan(&plan, &ov, ctx_tex.0, a);
+    }
     if ov.stray || ov.skipped != 0 {
         skipped(stats, if ov.stray { R_STRAY } else { ov.skipped });
         return result;
@@ -1153,6 +1344,7 @@ mod tests {
         let mut ov = Overlay {
             regions: vec![(at + 2, vec![0xFF, 0xEE, 0xDD, 0xCC])],
             stray: false,
+            stray_at: None,
             skipped: 0,
         };
         assert_eq!(ov.r8(at), 0x11, "live memory outside the regions");
@@ -1164,6 +1356,7 @@ mod tests {
         assert_eq!(live[4], 0x55, "the live bytes are never written");
         ov.w8(at + 8, 1);
         assert!(ov.stray, "a write outside the regions is noticed");
+        assert!(ov.stray_at.is_some(), "and where it went is kept");
         assert_eq!(live[8], 0x99);
     }
 
