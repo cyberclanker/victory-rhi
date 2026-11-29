@@ -8795,6 +8795,13 @@ impl Batch {
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
+            // `VICTORY_WIDE_STEAL=lpt|auto`: the largest refreshes first, so none is left for
+            // last on one thread while the others idle (`crate::order`).
+            let threads = crate::shadow::wide_threads() + 1;
+            let bytes = |i: usize| (self.refreshes[i].2 - self.refreshes[i].1) as u64;
+            if crate::order::heaviest_first(crate::order::mode(), self.refreshes.len(), threads, bytes) {
+                self.refreshes.sort_unstable_by_key(|r| std::cmp::Reverse(r.2 - r.1));
+            }
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
