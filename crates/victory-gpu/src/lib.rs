@@ -92,6 +92,7 @@ pub mod summary;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod order;
 mod shadow;
 #[cfg(windows)]
 mod tiles;
