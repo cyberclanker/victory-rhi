@@ -735,28 +735,53 @@ impl Layout {
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
-            for y in 0..m.height {
-                let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
-                if linear {
-                    let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
-                    copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+            let copy = |dst: &mut [u8], begin: usize, end: usize, offset: usize| {
+                for y in begin as u32..end as u32 {
+                    let linear_row = offset + (y as usize - begin) * row_pitch;
+                    if linear {
+                        let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
+                        copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
+                    } else {
+                        let tiled_row = (base + self.row(m, y, inner)) as usize;
+                        match chunk_size {
+                            Some(8) if tiled_row.is_multiple_of(8) => {
+                                copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(16) if tiled_row.is_multiple_of(16) => {
+                                copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            Some(32) if tiled_row.is_multiple_of(32) => {
+                                copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
+                            }
+                            _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
                         }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
+                        copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
                     }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                }
+            };
+            let offset = z as usize * depth_pitch;
+            let rows = m.height as usize;
+            #[cfg(all(
+                feature = "spm",
+                target_os = "windows",
+                target_env = "msvc",
+                target_arch = "x86_64"
+            ))]
+            if DETILE && !linear {
+                let count =
+                    crate::spm::workers(rows * bytes, rows.div_ceil(self.block[1] as usize));
+                if count > 1 {
+                    crate::spm::bands(
+                        &mut dst[offset..offset + slice_bytes],
+                        row_pitch,
+                        rows,
+                        count,
+                        |band, begin, end| copy(band, begin, end, 0),
+                    );
+                    continue;
                 }
             }
+            copy(dst, 0, rows, offset);
         }
         Ok(())
     }
