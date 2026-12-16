@@ -1,7 +1,8 @@
 use std::ffi::c_void;
 use std::sync::LazyLock;
 
-static MODE: LazyLock<String> = LazyLock::new(|| std::env::var("VICTORY_SPM").unwrap_or_default());
+pub(crate) static MODE: LazyLock<String> =
+    LazyLock::new(|| std::env::var("VICTORY_SPM").unwrap_or_default());
 
 unsafe extern "C" {
     fn victory_spm_bands(
@@ -13,20 +14,20 @@ unsafe extern "C" {
 }
 
 #[repr(align(64))]
-struct Slot<F>(Option<F>);
+struct Slot<F>(Option<F>, std::thread::Result<()>);
 
 extern "C" fn execute<F: FnOnce() + Send>(ctx: *mut c_void, index: i32) {
-    // Each index is issued once, with disjoint output slices. No unwind across C.
+    // SAFETY: Each index is issued once, with disjoint output slices. No unwind across C.
     let slot = unsafe { &mut *ctx.cast::<Slot<F>>().add(index as usize) };
-    slot.0.take().unwrap()();
+    slot.1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slot.0.take().unwrap()()));
 }
 
 fn dispatch<F: FnOnce() + Send>(jobs: impl ExactSizeIterator<Item = F>) {
     let count = jobs.len();
-    assert!((1..=4).contains(&count));
-    let mut slots = jobs.map(|job| Slot(Some(job)));
-    let mut batch: [_; 4] = std::array::from_fn(|_| slots.next().unwrap_or(Slot(None)));
-    // Both backends join before returning. Stack storage stays live through the barrier.
+    assert!((1..=8).contains(&count));
+    let mut slots = jobs.map(|job| Slot(Some(job), Ok(())));
+    let mut batch: [_; 8] = std::array::from_fn(|_| slots.next().unwrap_or(Slot(None, Ok(()))));
+    // SAFETY: Both backends join before returning. Stack storage stays live through the barrier.
     unsafe {
         victory_spm_bands(
             count as i32,
@@ -35,18 +36,23 @@ fn dispatch<F: FnOnce() + Send>(jobs: impl ExactSizeIterator<Item = F>) {
             i32::from(*MODE == "fastflow"),
         )
     };
+    for Slot(_, result) in batch {
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }
 
 use std::sync::Mutex;
 
-// Limit the entire process to one parallel detile at a time.
+// The FastFlow pool accepts one synchronous batch at a time.
 static ACTIVE: Mutex<()> = Mutex::new(());
 
 pub(super) fn workers(bytes: usize, units: usize) -> usize {
     if bytes < 16 << 20 || units < 8 || !matches!(MODE.as_str(), "fastflow" | "openmp") {
         return 1;
     }
-    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    4
 }
 
 pub(super) fn bands(
@@ -56,13 +62,43 @@ pub(super) fn bands(
     count: usize,
     copy: impl Fn(&mut [u8], usize, usize) + Sync,
 ) {
+    admitted(count, |n| {
+        if n < 2 {
+            copy(dst, 0, rows)
+        } else {
+            schedule(dst, pitch, rows, n, &copy)
+        }
+    });
+}
+
+pub(crate) fn drain(n: usize, work: &(impl Fn() + Sync)) {
+    admitted(n, |count| {
+        if count < 2 {
+            work()
+        } else {
+            dispatch((0..count).map(|_| work))
+        }
+    });
+}
+
+fn admitted(n: usize, run: impl FnOnce(usize)) {
+    if n < 2 {
+        return run(1);
+    }
     let Ok(_guard) = ACTIVE.try_lock() else {
-        return copy(dst, 0, rows);
+        return run(1);
     };
-    let start = std::env::var_os("VICTORY_SPM_TRACE").map(|_| std::time::Instant::now());
-    schedule(dst, pitch, rows, count, &copy);
+    let lease = crate::runtime::acquire(n);
+    timed(lease.count().max(1), run);
+}
+
+fn timed(n: usize, run: impl FnOnce(usize)) {
+    static TRACE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_SPM_TRACE").is_some());
+    let start = TRACE.then(std::time::Instant::now);
+    run(n);
     if let Some(t) = start {
-        eprintln!("SPM {}: {count} bands, {:?}", *MODE, t.elapsed());
+        eprintln!("SPM {}: {n} workers, {:?}", *MODE, t.elapsed());
     }
 }
 

@@ -29,7 +29,7 @@ static void openmp_bands(int count, Job job, void* context) {
 
 extern "C" void victory_spm_bands(int count, Job job, void* context, int fast) {
     if (!fast) return openmp_bands(count, job, context);
-    // Rust holds the process-wide detile lock through the join.
-    static ff::ParallelFor pool(4, false, false);
+    // Rust holds the process-wide batch lock through the join.
+    static ff::ParallelFor pool(8, false, false);
     pool.parallel_for(0, count, 1, 1, [=](long i) { job(context, i); }, count);
 }

@@ -177,7 +177,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let paths = crate::default_paths(paths)?;
-    let threads = jobs.unwrap_or(4).max(1);
+    let threads = victory_formats::runtime::background(jobs.unwrap_or(4).max(1));
     let began = std::time::Instant::now();
     let done = Mutex::new(HashSet::new());
     let counts = [const { AtomicUsize::new(0) }; 5];
@@ -191,33 +191,29 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else {
-                                continue;
-                            };
-                            let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
-                            if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
-                                counts[3].fetch_add(1, Ordering::Relaxed);
-                                break;
-                            }
-                            if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash) {
-                                continue;
-                            }
-                            let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
-                            if n.is_multiple_of(1000) {
-                                println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
-                            }
-                            let which = match victory_hle::modules::d3d12x::warm_shader(&bytes) {
-                                Ok(true) => 0,
-                                Ok(false) => 1,
-                                Err(_) => 2,
-                            };
-                            counts[which].fetch_add(1, Ordering::Relaxed);
-                        }
-                    });
+            victory_formats::runtime::drain(threads.min(jobs.len()), || {
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(bytes) = job.bytes() else {
+                        continue;
+                    };
+                    let hash = blake3::hash(&bytes).to_hex()[..16].to_owned();
+                    if limit.is_some_and(|n| began.elapsed().as_secs() >= n) {
+                        counts[3].fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    if (!all && !wanted.contains(&hash)) || !lock(&done).insert(hash) {
+                        continue;
+                    }
+                    let n = counts[4].fetch_add(1, Ordering::Relaxed) + 1;
+                    if n.is_multiple_of(1000) {
+                        println!("warm-up      {n} shaders so far, {:.0} s", began.elapsed().as_secs_f64());
+                    }
+                    let which = match victory_hle::modules::d3d12x::warm_shader(&bytes) {
+                        Ok(true) => 0,
+                        Ok(false) => 1,
+                        Err(_) => 2,
+                    };
+                    counts[which].fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
@@ -273,6 +269,7 @@ pub fn run(
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let threads = victory_formats::runtime::background(threads);
     let seen = Mutex::new(HashSet::new());
     let total = Mutex::new(Tally::default());
     for root in &paths {
@@ -288,28 +285,24 @@ pub fn run(
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        let mut t = Tally {
-                            list,
-                            ..Tally::default()
-                        };
-                        let mut checks = Checks {
-                            keep: (!pairs.is_empty()).then(|| kept.clone()),
-                            validator: validate
-                                .then(|| Validator::load(dll.as_deref()).ok())
-                                .flatten(),
-                            host: pipelines
-                                .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
-                                .flatten(),
-                        };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
-                        lock(&total).merge(t);
-                    });
+            victory_formats::runtime::drain(threads.min(jobs.len()), || {
+                let mut t = Tally {
+                    list,
+                    ..Tally::default()
+                };
+                let mut checks = Checks {
+                    keep: (!pairs.is_empty()).then(|| kept.clone()),
+                    validator: validate
+                        .then(|| Validator::load(dll.as_deref()).ok())
+                        .flatten(),
+                    host: pipelines
+                        .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
+                        .flatten(),
+                };
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    translate(job, entry.path(), &seen, &mut t, &mut checks);
                 }
+                lock(&total).merge(t);
             });
         }
     }
@@ -400,6 +393,7 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let threads = victory_formats::runtime::background(threads);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
@@ -414,29 +408,25 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             };
             let jobs = sources(&data);
             let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
+            victory_formats::runtime::drain(threads.min(jobs.len()), || {
+                while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(bytes) = job.bytes() else { continue };
+                    let hash = blake3::hash(&bytes);
+                    if !lock(&seen).insert(hash) {
+                        continue;
+                    }
+                    match victory_hle::modules::d3d12x::precompile(&bytes) {
+                        Ok(_) => {
+                            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_multiple_of(1000) {
+                                println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
                             }
                         }
-                    });
+                        Err(why) => {
+                            let mut failed = lock(&failed);
+                            failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                        }
+                    }
                 }
             });
         }

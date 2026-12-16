@@ -10,3 +10,5 @@ pub mod texture;
 pub mod xma;
 #[cfg(all(feature = "spm", target_os = "windows", target_env = "msvc", target_arch = "x86_64"))]
 mod spm;
+
+pub mod runtime;
