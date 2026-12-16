@@ -612,7 +612,13 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
         const RATES: [u32; 4] = [24_000, 32_000, 44_100, 48_000];
         xma::Decoder::new(channels, RATES[context.field(1, 27, 2) as usize])
     });
-    let mut pcm = Vec::with_capacity(xma::FRAME_SAMPLES * channels);
+    // Keep decode order and the ring publication point unchanged.
+    thread_local! {
+        static FRAME: std::cell::Cell<Vec<i16>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let reuse = victory_formats::runtime::enabled();
+    let mut pcm = if reuse { FRAME.take() } else { Vec::new() };
+    pcm.reserve(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&frame.data, frame.bits, &mut pcm) {
         voice.trace.bad_frames += 1;
@@ -646,6 +652,10 @@ fn decode(context: Context, voice: &mut Voice) -> bool {
     let skip = (voice.skip * channels).min(pcm.len());
     voice.skip -= skip / channels;
     voice.pcm.extend(&pcm[skip..]);
+    if reuse && pcm.capacity() <= 2 * xma::FRAME_SAMPLES {
+        pcm.clear();
+        FRAME.set(pcm);
+    }
     if looping {
         // The loop's own skip is of its first frame, decoded next: not of
         // this one, its last.

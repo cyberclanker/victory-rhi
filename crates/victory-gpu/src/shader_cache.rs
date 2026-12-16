@@ -163,20 +163,51 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+mod flight {
+    use std::collections::HashSet;
+    use std::sync::{Condvar, LazyLock, Mutex};
+    use victory_pipeline::CacheKey;
+
+    static ACTIVE: LazyLock<Mutex<HashSet<CacheKey>>> = LazyLock::new(Mutex::default);
+    static DONE: Condvar = Condvar::new();
+    pub(super) struct Flight(CacheKey);
+
+    pub(super) fn claim(key: CacheKey) -> Option<Flight> {
+        if !victory_formats::runtime::enabled() { return None; }
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ready = DONE
+            .wait_while(active, |set| set.contains(&key))
+            .unwrap_or_else(|e| e.into_inner());
+        ready.insert(key);
+        Some(Flight(key))
+    }
+
+    impl Drop for Flight {
+        fn drop(&mut self) {
+            ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+            DONE.notify_all();
+        }
+    }
+}
+
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+    let mut scratch = victory_formats::runtime::scratch(0);
+    let input = &mut scratch.0;
+    input.reserve(build.len() + container.len());
+    input.extend_from_slice(build);
+    input.extend_from_slice(container);
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
         let path = cache
-            .get_or_convert(&converter, &input)
+            .with_miss_guard(&converter, input, flight::claim)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let (counter, what) = if converter.ran.load(Ordering::Relaxed) {

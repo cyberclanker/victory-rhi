@@ -977,39 +977,35 @@ impl Player {
             .max(1);
         let (frame, roots) = (&self.frame, &self.roots);
         let (swapped, kept) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        std::thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    while let Some(p) = frame.pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let recorded = |i: u32| {
-                            let c = frame.codes.get(i as usize)?;
-                            let mut bytes = vec![0; c.len as usize];
-                            read_at(&file, &mut bytes, c.at).ok()?;
-                            Some(bytes)
-                        };
-                        let root = |id: u32| roots.get(&id).cloned();
-                        let taken = std::cell::Cell::new(false);
-                        let mut m = super::pso::make(&device, &p.parts, root, |i| {
-                            let other = shaders.and_then(|dir| {
-                                let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
-                                let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
-                                std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
-                            });
-                            taken.set(taken.get() || other.is_some());
-                            other.or_else(|| recorded(i))
-                        });
-                        if taken.get() && m.is_err() {
-                            // Not for the root signature or the other stage recorded.
-                            kept.fetch_add(1, Ordering::Relaxed);
-                            m = super::pso::make(&device, &p.parts, root, recorded);
-                        } else if taken.get() {
-                            swapped.fetch_add(1, Ordering::Relaxed);
-                        }
-                        made.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push((p.id, m));
-                    }
+        victory_formats::runtime::drain(threads, || {
+            while let Some(p) = frame.pipelines.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let recorded = |i: u32| {
+                    let c = frame.codes.get(i as usize)?;
+                    let mut bytes = vec![0; c.len as usize];
+                    read_at(&file, &mut bytes, c.at).ok()?;
+                    Some(bytes)
+                };
+                let root = |id: u32| roots.get(&id).cloned();
+                let taken = std::cell::Cell::new(false);
+                let mut m = super::pso::make(&device, &p.parts, root, |i| {
+                    let other = shaders.and_then(|dir| {
+                        let own = || frame.codes.get(i as usize).map(|c| c.hash[..8].iter().map(|b| format!("{b:02x}")).collect());
+                        let hash = title_hash(p, i).map(str::to_owned).or_else(own)?;
+                        std::fs::read(dir.join(format!("{hash}.dxil"))).ok()
+                    });
+                    taken.set(taken.get() || other.is_some());
+                    other.or_else(|| recorded(i))
                 });
+                if taken.get() && m.is_err() {
+                    // Not for the root signature or the other stage recorded.
+                    kept.fetch_add(1, Ordering::Relaxed);
+                    m = super::pso::make(&device, &p.parts, root, recorded);
+                } else if taken.get() {
+                    swapped.fetch_add(1, Ordering::Relaxed);
+                }
+                made.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((p.id, m));
             }
         });
         let mut refused = Vec::new();
@@ -1443,28 +1439,24 @@ impl Player {
             let map = stagings[k].1;
             let next = AtomicUsize::new(0);
             let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
-            std::thread::scope(|scope| {
-                for _ in 0..8.min(batch.len()) {
-                    scope.spawn(|| {
-                        while let Some(&(i, at)) = batch.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let (_, len, from) = &parts[i];
-                            // SAFETY: this part's own bytes of the mapping.
-                            let to = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (map + at as usize) as *mut u8,
-                                    *len as usize,
-                                )
-                            };
-                            if *from == ZERO {
-                                to.fill(0);
-                            } else if let Err(e) = read_at(file, to, *from) {
-                                failed
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get_or_insert(e);
-                            }
-                        }
-                    });
+            victory_formats::runtime::drain(8.min(batch.len()), || {
+                while let Some(&(i, at)) = batch.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let (_, len, from) = &parts[i];
+                    // SAFETY: this part's own bytes of the mapping.
+                    let to = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (map + at as usize) as *mut u8,
+                            *len as usize,
+                        )
+                    };
+                    if *from == ZERO {
+                        to.fill(0);
+                    } else if let Err(e) = read_at(file, to, *from) {
+                        failed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_or_insert(e);
+                    }
                 }
             });
             if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {

@@ -532,8 +532,13 @@ fn workers() -> bool {
             std::thread::available_parallelism().map_or(2, |n| n.get()),
             crate::residency::limited_host_ram(),
         );
-        tracing::info!(workers, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
+        let total = victory_formats::runtime::service(workers + screens);
+        // General workers also take screen jobs first. Keep both general
+        // slots available when the budget leaves no dedicated screen lane.
+        let screens = screens.min(total.saturating_sub(workers));
+        let workers = total - screens;
+        tracing::info!(workers, screens, "pipeline workers");
         for i in 0..workers + screens {
             let screens_only = i >= workers;
             let spawned = std::thread::Builder::new()

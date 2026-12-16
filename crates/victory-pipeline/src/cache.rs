@@ -48,10 +48,21 @@ impl Cache {
 
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
+        self.with_miss_guard(converter, input, |_| None::<()>)
+    }
+
+    /// Take an optional per-key guard only on misses. Another caller may
+    /// have published the file while this caller waited for the guard.
+    pub fn with_miss_guard<G>(&self, converter: &dyn Converter, input: &[u8],
+        guard: impl FnOnce(CacheKey) -> Option<G>) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
         let path = self.path_for(&key);
         if path.is_file() {
             tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache hit");
+            return Ok(path);
+        }
+        let _guard = guard(key);
+        if _guard.is_some() && path.is_file() {
             return Ok(path);
         }
         let output = converter

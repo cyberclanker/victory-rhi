@@ -212,6 +212,7 @@ struct State {
     count: usize,
     /// Helpers inside a call.
     running: usize,
+    helper_limit: usize,
     panicked: bool,
 }
 
@@ -229,7 +230,7 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, helper_limit: 0, panicked: false }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
@@ -252,6 +253,10 @@ impl Pool {
     fn help(&self) {
         let mut state = self.state();
         loop {
+            if state.running >= state.helper_limit {
+                state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            }
             let Some((work, i)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
@@ -278,18 +283,24 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
+        let wanted = count.min(self.threads) - 1;
+        let helpers = victory_formats::runtime::helpers(wanted);
+        if helpers.count() == 0 {
+            return (0..count).for_each(f);
+        }
         let _spread = crate::timeline::span("landing: spread over threads");
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
+        state.helper_limit = helpers.count();
         (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
         drop(state);
-        if count > self.threads {
+        if helpers.count() == self.threads - 1 {
             self.more.notify_all();
         } else {
-            (1..count).for_each(|_| self.more.notify_one());
+            (0..helpers.count()).for_each(|_| self.more.notify_one());
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
